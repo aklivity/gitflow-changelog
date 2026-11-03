@@ -13,7 +13,7 @@ permissions:
 jobs:
   release:
     name: Release v${{ inputs.version }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Configure git credentials
         run: |
