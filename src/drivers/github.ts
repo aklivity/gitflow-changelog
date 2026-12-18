@@ -91,56 +91,34 @@ function collectNew(
   return addedAny;
 }
 
-// Walks pages `from` down to `downTo` (inclusive), newest-first, stopping
-// early the first time a page yields nothing new — new events are always
-// clustered near the end, so this avoids re-walking a large repo's entire
-// history every run. `ceiling` tracks the highest page number known to
-// exist; every fetched page's own Link header is re-checked against it, and
-// if a page reports a HIGHER total than `ceiling.value`, the newly-revealed
-// range is walked first (newest-first, same stopping rule, recursively) —
-// covering an event that landed anywhere during this walk, not only one
-// present before it started — before this call's own remaining pages
-// continue from where they were.
-//
-// This is what a naive "compute the last page once, from the very first
-// request, then walk that fixed range" version gets wrong on a live repo:
-// if any new event lands between that first request and a later one in the
-// same walk, the true last page grows, page boundaries shift, and whatever
-// falls in the newly-revealed range is silently never fetched at any page
-// number — see aklivity/zilla-plus#1073/#1075, both squash-merged within
-// the same rough window of activity as a release run that missed them
-// entirely, with no error or warning anywhere.
-async function walkRange(
-  owner: string,
-  repo: string,
-  token: string,
-  lastEventId: number,
-  from: number,
-  downTo: number,
-  ceiling: { value: number },
-  seen: Set<number>,
-  collected: GithubIssueEvent[],
-): Promise<void> {
-  for (let page = from; page >= downTo; page -= 1)
-  {
-    const { events, lastPage } = await fetchEventsPage(owner, repo, page, token);
-    if (lastPage !== undefined && lastPage > ceiling.value)
-    {
-      const revealedFrom = lastPage;
-      const revealedDownTo = ceiling.value + 1;
-      ceiling.value = lastPage;
-      await walkRange(owner, repo, token, lastEventId, revealedFrom, revealedDownTo, ceiling, seen, collected);
-    }
-    if (!collectNew(events, lastEventId, seen, collected))
-    {
-      return;
-    }
-  }
-}
+// After the first page that holds nothing newer than the watermark, keep
+// reading this many more pages before concluding the walk is done. Event
+// ids are not strictly monotonic in feed order (same-second events can be
+// listed with a lower id ahead of a higher one), so the first "old" page can
+// still be adjacent to a straggler.
+const GRACE_PAGES = 1;
 
-// Repo-wide, incremental walk of /issues/events — a single bulk paginated
+// Repo-wide, incremental read of /issues/events — a single bulk paginated
 // feed that covers both issues and PRs (every PR is an issue under the
 // hood), rather than one call per issue or a separate PR-only fetch.
+//
+// The feed is NEWEST-FIRST: page 1 holds the most recent events and the
+// highest page number is the oldest history (confirmed against
+// aklivity/zilla: page 1 = ids descending from "now", last page = 2021).
+// So the walk must start at page 1 and move toward higher page numbers,
+// stopping once it has passed the watermark.
+//
+// This direction is also the drift-safe one. New events only ever land at the
+// front of the feed, which pushes already-listed events to a HIGHER page
+// number — i.e. further along in the walk, never behind it. The worst case
+// is seeing an event twice (deduplicated by id), never skipping one.
+//
+// An earlier version assumed the opposite ordering: it read page 1, then
+// walked from the last page back toward page 2 and stopped at the first
+// page with nothing new. With a warm cache the last page is ancient history,
+// so that stopped immediately and only page 1 (the newest 100 events) was
+// ever read — silently dropping every event beyond 100 since the previous
+// run (aklivity/zilla 2.9.0-rc8: 22 merged PRs).
 export async function walkNewEvents(
   owner: string,
   repo: string,
@@ -150,13 +128,28 @@ export async function walkNewEvents(
   const seen = new Set<number>();
   const collected: GithubIssueEvent[] = [];
 
-  const first = await fetchEventsPage(owner, repo, 1, token);
-  const ceiling = { value: first.lastPage ?? 1 };
-  collectNew(first.events, lastEventId, seen, collected);
-
-  if (ceiling.value > 1)
+  let stale = 0;
+  for (let page = 1; ; page += 1)
   {
-    await walkRange(owner, repo, token, lastEventId, ceiling.value, 2, ceiling, seen, collected);
+    const { events } = await fetchEventsPage(owner, repo, page, token);
+    if (events.length === 0)
+    {
+      break;
+    }
+    const hasNewer = events.some((event) => event.id > lastEventId);
+    collectNew(events, lastEventId, seen, collected);
+    if (hasNewer)
+    {
+      stale = 0;
+    }
+    else if ((stale += 1) > GRACE_PAGES)
+    {
+      break;
+    }
+    if (events.length < PER_PAGE)
+    {
+      break;
+    }
   }
 
   return collected.sort((a, b) => a.id - b.id);

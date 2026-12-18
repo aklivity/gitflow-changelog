@@ -344,94 +344,118 @@ describe('walkNewEvents', () => {
     vi.unstubAllGlobals();
   });
 
+  // GitHub serves /issues/events NEWEST-FIRST: page 1 holds the highest ids
+  // and the last page is the oldest history. Model that faithfully.
+  function stubFeed(ids: number[], perPage = 100, drift?: (requestNumber: number) => void) {
+    let requests = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      drift?.(requests);
+      requests += 1;
+      const page = pageOf(url);
+      const sorted = [...ids].sort((a, b) => b - a);
+      const slice = sorted.slice((page - 1) * perPage, page * perPage);
+      return pageResponse(slice.map(issueEvent), Math.max(1, Math.ceil(sorted.length / perPage)));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  const range = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+
   it('returns every event when everything fits on a single page', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => pageResponse([issueEvent(1), issueEvent(2)], undefined)));
+    stubFeed([1, 2]);
 
     const events = await walkNewEvents('acme', 'widget', 'token', 0);
 
     expect(events.map((event) => event.id)).toEqual([1, 2]);
   });
 
-  it('stops walking backward once a page has nothing newer than lastEventId', async () => {
-    // 5 pages total, no drift. Only pages 4 and 5 have anything newer than
-    // lastEventId=30; page 3 has nothing new and should end the walk before
-    // pages 2 or 1 (beyond the initial bootstrap fetch) are ever requested.
+  // The aklivity/zilla 2.9.0-rc8 regression. With a warm cache, everything
+  // newer than the watermark can span several pages (here 250 new events =
+  // pages 1-3). The old walk read page 1 and then jumped to the OLDEST page,
+  // saw nothing new, and stopped — losing pages 2 and 3 with no error.
+  it('reads every page newer than the watermark, not just page 1', async () => {
+    const fetchMock = stubFeed(range(1, 1000));
+
+    const events = await walkNewEvents('acme', 'widget', 'token', 750);
+
+    expect(events.map((event) => event.id)).toEqual(range(751, 1000));
+    // Pages 1-3 hold new events; page 4 is the first fully-old page, plus
+    // one grace page (5). Nothing near the oldest page may be requested.
+    expect(fetchMock.mock.calls.map(([url]) => pageOf(url as string))).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('does a full walk when there is no watermark yet', async () => {
+    stubFeed(range(1, 250));
+
+    const events = await walkNewEvents('acme', 'widget', 'token', 0);
+
+    expect(events.map((event) => event.id)).toEqual(range(1, 250));
+  });
+
+  it('stops after the grace page once the watermark is passed', async () => {
+    const fetchMock = stubFeed(range(1, 1000));
+
+    const events = await walkNewEvents('acme', 'widget', 'token', 990);
+
+    expect(events.map((event) => event.id)).toEqual(range(991, 1000));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('returns nothing when no event is newer than the watermark', async () => {
+    stubFeed(range(1, 300));
+
+    const events = await walkNewEvents('acme', 'widget', 'token', 300);
+
+    expect(events).toEqual([]);
+  });
+
+  it('keeps going past a straggler whose id is lower than its feed neighbours', async () => {
+    // Same-second events are not strictly id-ordered in the feed, so a page
+    // can mix ids either side of the watermark; the walk must not stop early.
     const fetchMock = vi.fn(async (url: string) => {
       const page = pageOf(url);
-      const byPage: Record<number, ReturnType<typeof issueEvent>[]> = {
-        1: [issueEvent(10)],
-        2: [issueEvent(20)],
-        3: [issueEvent(25)],
-        4: [issueEvent(40)],
-        5: [issueEvent(50)],
+      const byPage: Record<number, number[]> = {
+        1: range(5001, 5100).reverse(),
+        2: [5000, ...range(4901, 4999).reverse()],
+        3: range(1, 100).reverse(),
+        4: range(1, 50).reverse(),
       };
-      return pageResponse(byPage[page], 5);
+      return pageResponse((byPage[page] ?? []).map(issueEvent), 4);
     });
     vi.stubGlobal('fetch', fetchMock);
 
-    const events = await walkNewEvents('acme', 'widget', 'token', 30);
+    const events = await walkNewEvents('acme', 'widget', 'token', 4990);
 
-    expect(events.map((event) => event.id)).toEqual([40, 50]);
-    // Bootstrap (page 1) + page 5 + page 4 + page 3 (empty, ends the walk).
-    // Pages 2 and beyond must never be requested.
-    expect(fetchMock).toHaveBeenCalledTimes(4);
-    expect(fetchMock.mock.calls.map(([url]) => pageOf(url as string)).sort((a, b) => a - b)).toEqual([1, 3, 4, 5]);
+    expect(events.map((event) => event.id).slice(0, 2)).toEqual([4991, 4992]);
+    expect(events).toHaveLength(110);
   });
 
-  // The regression case: a naive "compute the last page once, from the
-  // very first request" walk would stop at page 3 and never learn page 4
-  // exists at all — silently dropping event 4 with no error anywhere. This
-  // is the exact shape of aklivity/zilla-plus#1073/#1075 going missing from
-  // a real changelog run.
-  it('picks up a page that appears only after the walk has already started (pagination drift)', async () => {
-    const fetchMock = vi.fn(async (url: string) => {
-      const page = pageOf(url);
-      if (page === 1)
+  // New events land at the FRONT of the feed, pushing already-listed events
+  // to a higher page number — i.e. ahead of the walk, never behind it. So
+  // drift costs a duplicate (deduplicated), never a missed event.
+  it('survives events arriving mid-walk (pagination drift) without loss or duplicates', async () => {
+    const ids = range(1, 300);
+    let nextId = 301;
+    const fetchMock = stubFeed(ids, 100, () => {
+      // Every request, 15 new events land at the front of the feed.
+      for (let n = 0; n < 15; n += 1)
       {
-        // At the moment of this request, only 3 pages exist.
-        return pageResponse([issueEvent(1)], 3);
+        ids.push(nextId);
+        nextId += 1;
       }
-      if (page === 3)
-      {
-        // By the time page 3 is fetched, a new event has pushed the total
-        // to 4 pages — discovered here, mid-walk, not at the start.
-        return pageResponse([issueEvent(3)], 4);
-      }
-      if (page === 4)
-      {
-        return pageResponse([issueEvent(4)], 4);
-      }
-      if (page === 2)
-      {
-        return pageResponse([issueEvent(2)], 4);
-      }
-      throw new Error(`unexpected page ${page}`);
     });
-    vi.stubGlobal('fetch', fetchMock);
 
-    const events = await walkNewEvents('acme', 'widget', 'token', 0);
+    const events = await walkNewEvents('acme', 'widget', 'token', 100);
 
-    expect(events.map((event) => event.id)).toEqual([1, 2, 3, 4]);
-  });
-
-  it('deduplicates an event refetched twice across the recursive drift-handling paths', async () => {
-    // Drift is discovered twice in a row (3 -> 4, then 4 -> 5), and the
-    // walk must still land on each real event exactly once.
-    const fetchMock = vi.fn(async (url: string) => {
-      const page = pageOf(url);
-      if (page === 1) return pageResponse([issueEvent(1)], 3);
-      if (page === 3) return pageResponse([issueEvent(3)], 4);
-      if (page === 4) return pageResponse([issueEvent(4)], 5);
-      if (page === 5) return pageResponse([issueEvent(5)], 5);
-      if (page === 2) return pageResponse([issueEvent(2)], 5);
-      throw new Error(`unexpected page ${page}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const events = await walkNewEvents('acme', 'widget', 'token', 0);
-
-    expect(events.map((event) => event.id)).toEqual([1, 2, 3, 4, 5]);
-    expect(new Set(events.map((event) => event.id)).size).toBe(5);
+    const got = events.map((event) => event.id);
+    expect(new Set(got).size).toBe(got.length);
+    // Everything that existed when the walk began (101..300) must be present.
+    for (const id of range(101, 300))
+    {
+      expect(got).toContain(id);
+    }
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(3);
   });
 });
 
